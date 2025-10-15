@@ -1,0 +1,130 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Ctrl+Shift+Enter*. 
+```{r}
+library(presto)
+library(ggrastr)
+library(ggpubr)
+```
+
+```{r}
+so_hm_C1C2_mouse = so_hm %>% subset(subset = species == 'mouse' & cellIdent %in% c('C1', 'C2'))
+so_hm_C1C2_mouse@meta.data <- droplevels(so_hm_C1C2_mouse@meta.data)
+so_hm_C1C2_human = so_hm %>% subset(subset = species == 'human' & cellIdent %in% c('C1', 'C2'))
+so_hm_C1C2_human@meta.data <- droplevels(so_hm_C1C2_human@meta.data)
+
+```
+
+```{r}
+so_hm_C1C2_mouse
+```
+
+```{r}
+so_hm_C1C2_human
+```
+
+```{r}
+Idents(so_hm_C1C2_mouse) = so_hm_C1C2_mouse$cellIdent
+mouse_DE_res = wilcoxauc(so_hm_C1C2_mouse, 'cellIdent')
+head(mouse_DE_res %>% arrange(pval) %>% filter(group == 'C1'), 5)
+```
+```{r}
+Idents(so_hm_C1C2_human) = so_hm_C1C2_human$cellIdent
+human_DE_res = wilcoxauc(so_hm_C1C2_human, 'cellIdent')
+head(human_DE_res %>% arrange(pval) %>% filter(group == 'C1'), 5)
+```
+```{r}
+dd = data.frame(feature = human_DE_res$feature,
+           group = human_DE_res$group,
+           human_logFC = human_DE_res$logFC,
+           mouse_logFC = mouse_DE_res$logFC,
+           mouse_padj = mouse_DE_res$padj,
+           human_padj = human_DE_res$padj)
+head(dd)
+```
+
+```{r}
+range(d$human_logFC)
+range(d$mouse_logFC)
+```
+
+```{r}
+subset_DE_logFC_comparison_C2vs1 = function(d, cluster, 
+                                    padj_mouse = 1e-5, padj_human = 1e-5, 
+                                    minlogFC_mouse = 0.5,
+                                    label_minlogFC_mouse = 1, label_minlogFC_human = 1) {
+    d_clust = d %>% filter(group == cluster) # restrict to cluster of interest
+    
+    # restrict to genes that are differentially expressed in either mouse or human
+    d_clust = d_clust %>% filter(mouse_padj < padj_mouse | human_padj < padj_human)
+    
+    # restrict to genes that are differentially expressed in mouse by at least certain log FC
+    d_clust = d_clust %>% filter(abs(mouse_logFC) > minlogFC_mouse)
+    
+    # label genes that are up in both mouse and human
+    tolabel = d_clust %>% filter(abs(mouse_logFC) > label_minlogFC_mouse & abs(human_logFC) > label_minlogFC_human &
+                                mouse_logFC * human_logFC > 0)
+    
+    p = ggplot(data = d_clust) +
+        geom_vline(xintercept = 0, linetype = 'dashed') + 
+        geom_hline(yintercept = 0, linetype = 'dashed') +
+        geom_abline(slope=1, intercept=0, linetype = 'dashed', col = 'grey48') +
+        geom_point_rast(aes(x = human_logFC, y = mouse_logFC), size = 0.3) +
+        theme_classic(base_size = 14) +
+        stat_cor(aes(x = human_logFC, y = mouse_logFC, label = ..r.label..), method = 'pearson', 
+             label.x = min(d$human_logFC), label.y = max(d$mouse_logFC), size = 4) +
+        geom_text_repel(data = tolabel, aes(x = human_logFC, y = mouse_logFC, label = feature),
+                   max.overlaps = 50, size = 3, segment.size = 0.1, min.segment.length = 0, 
+                    force = 3, force_pull = 2, seed = 0) +
+        ggtitle(cluster) +
+        #xlab(paste0('Human logFC (', cluster, '-labeled cells vs. rest)')) +
+        #ylab(paste0('Mouse logFC (', cluster, ' cells vs. rest)')) + 
+        theme(legend.position = 'none') + 
+        scale_y_continuous(limits = c(min(d$mouse_logFC), max(d$mouse_logFC)), 
+                           breaks = seq(-2.5, 2.5, 0.5)) +
+        scale_x_continuous(limits = c(min(d$human_logFC), max(d$human_logFC)), 
+                           breaks = seq(-2.5, 2.5, 0.5)) + 
+        theme(plot.title = element_text(hjust = 0.5))
+}
+```
+
+
+```{r}
+fig.size(4.5, 5)
+plots = list()
+for (cl in unique(human_DE_res$group)) {
+    #pdf(paste0('figures/degs_', cl,'.pdf'), width = 5, height = 4.5)
+    p = subset_DE_logFC_comparison_C2vs1(d, cl, 1e-2, # filter to stuff significant in mouse
+                                          1,  # no need to be significant in human
+                                          0.1,  # filter to stuff at least |logFC| > x in mouse
+                                          0.2,  # label filter mouse
+                                          0.2)  # label filter human
+    #print(p)
+    #dev.off()
+    p
+    plots[[cl]] = p
+}
+```
+
+
+```{r}
+plots[['C2']] + ggtitle('') + #C2 vs. C1
+    xlab(paste0('Human logFC (C2-labeled vs. C1-labeled)')) +
+    ylab(paste0('Mouse logFC (C2 vs. C1)'))
+```
+```{r}
+#Copy and paste in Console to run this. It doesn't work running it from here.
+ggsave("Joyce_Kang/mousevshuman_C2vsC1.tiff", units="in", height=4, width=5, dpi=300, compression = 'lzw')
+```
+
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Ctrl+Alt+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Ctrl+Shift+K* to preview the HTML file).
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.

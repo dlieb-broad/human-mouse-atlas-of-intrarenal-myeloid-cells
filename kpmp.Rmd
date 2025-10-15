@@ -1,0 +1,736 @@
+---
+title: "kpmp"
+output: html_document
+date: "2023-06-03"
+---
+#Merge mouse and KPMP data and transfer labels from mouse to KPMP
+#Mostly adapted from Joyce Kang
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = "/home/rstudio")
+
+```
+
+```{r INITIALIZE}
+library(homologene)
+library(org.Mm.eg.db)
+library(parallel)
+library(harmony)
+library(VennDiagram)
+
+core_folder <- "R_scripts/core"
+rnaseqFolder <- core_folder # so code will work in Terra and on hacohenlab server
+source(file.path(core_folder, "scRNAseq.R"))
+project <- "lupus_mouse"
+
+getwd()
+```
+
+```{r INITIALIZE TERRA/GOOGLE CLOUD - RELATED VARIABLES}
+terra_project <- Sys.getenv('WORKSPACE_NAMESPACE')
+terra_workspace <- Sys.getenv('WORKSPACE_NAME')
+terra_bucket <- Sys.getenv('WORKSPACE_BUCKET')
+terra_R_folder <- glue("{terra_bucket}/R")
+
+if (FALSE){
+  #Copy this script from my persistent disk to the workspace bucket
+  system(glue("gsutil cp R_scripts/kpmp.Rmd {terra_R_folder}/R_scripts"),intern=TRUE)
+
+  
+  
+  #Sync analysis files from my persistent disk to the workspace bucket
+  system(glue("gsutil -m rsync -r analysis/ {terra_bucket}/analysis"), intern=TRUE)
+  
+  #Sync R data objects from my persistent disk to the workspace bucket
+  system(glue("gsutil -m rsync -r R_data  {terra_R_folder}/R_data"), intern=TRUE)
+  
+  #Sync core R scripts from my persistent disk to the workspace bucket 
+  system(glue("gsutil -m rsync -r R_scripts/core  {terra_R_folder}/R_scripts/core"), intern=TRUE)
+
+
+  
+  #sync FROM bucket TO persistent disk
+  #R_data
+  system(glue("gsutil -m rsync -r {terra_R_folder}/R_data R_data/"), intern=TRUE)
+  
+  #R_scripts
+  system(glue("gsutil -m rsync -r {terra_R_folder}/R_scripts R_scripts/"), intern=TRUE)
+}
+```
+
+
+```{r Set basic variables}
+strains <- c('nzbw', 'mrl', 'yaa', 'bxsb', 'human')
+analysisFolder <- "analysis/kpmp"
+```
+
+```{r Load Seurat Object (Combined KPMP + AMP and pull out KPMP)}
+
+so_amp_kpmp <- readRDS("R_data/kpmp/KPMP_27_LD_18_AMP197_Myeloid_011922_djl.rds")
+
+
+so_kpmp <- so_amp_kpmp %>% subset(orig.ident == "KPMP")
+so_kpmp@meta.data <- so_kpmp@meta.data %>% droplevels()
+
+
+#remove metadata columns we don't need
+so_kpmp@meta.data <- so_kpmp@meta.data %>% dplyr::select(!c(orig.ident, samplegroup, integrated_snn_res.0.5, seurat_clusters, myeloidCluster, Activity, Chronicity))
+so_kpmp$sampleGroup <- factor(so_kpmp$sampleGroup, c("KPMP_LD", "KPMP_disease"))
+
+#load sampleTypes from file form Raji. They were not in Seurat object, so we need to add them
+#sampleType has 4 values; we'll also make a version with 3 values where two values are combined
+kpmp_sampleTypes_4 <- c("DKD", "HCKD", "AKI", "LD")
+kpmp_sampleTypes_3 <- c("CKD", "AKI", "LD")
+
+kpmp_sampleTypes_byCell <- data.frame(fread("KPMP/KPMP_LD_27_18_barcode_sampletype.txt"))
+kpmp_sampleTypes_byCell <- kpmp_sampleTypes_byCell %>% dplyr::rename(sampleType4 = sampleType)
+kpmp_sampleTypes_byCell$sampleType3 <- ifelse (kpmp_sampleTypes_byCell$sampleType4 %in% c("DKD", "HCKD"), "CKD", kpmp_sampleTypes_byCell$sampleType4)
+kpmp_sampleTypes_byCell$sampleType4 <- factor(kpmp_sampleTypes_byCell$sampleType4, kpmp_sampleTypes_4)
+kpmp_sampleTypes_byCell$sampleType3 <- factor(kpmp_sampleTypes_byCell$sampleType3, kpmp_sampleTypes_3)
+
+#there are 41 cells in seurat object that aren't in Raji's list. We will drop those by right joining
+kpmp_meta <- so_kpmp@meta.data %>% rownames_to_column("barcode") %>% right_join(kpmp_sampleTypes_byCell, by = c("barcode", "samplename"))
+rownames(kpmp_meta) <- kpmp_meta$barcode
+kpmp_meta$barcode <- NULL
+so_kpmp <- so_kpmp %>% subset(cells = rownames(kpmp_meta)) #reduce Seurat object to the cells in Raji's list
+so_kpmp@meta.data <- kpmp_meta
+rm(kpmp_meta, kpmp_sampleTypes_byCell)
+
+exp_human <- so_kpmp@assays$RNA@counts
+meta_human = so_kpmp@meta.data
+meta_human$Cell <- rownames(meta_human)
+meta_human$species = 'human'
+meta_human <- meta_human %>% dplyr::rename(mysample = samplename)
+meta_human$mycellIdent <- "human"
+meta_human$technology <- "3'v3"
+meta_human$strain <- "human"
+
+kpmp_patients <- meta_human %>% dplyr::summarise(.by = c(mysample, sampleType3, sampleType4)) %>% arrange(mysample)
+rownames(kpmp_patients) <- kpmp_patients$mysample
+
+if(FALSE){
+  vars_saveByName(so_kpmp, "R_data/kpmp/")
+}
+
+```
+
+#Define genes to exclude from highly variable genes (MT, ribo, prolif)
+```{r}
+mt_ri <- grep("^MT-|^RPL|^RPS", row.names(exp_human), value = TRUE)
+cycle_prolif <- c(cc.genes$g2m.genes, cc.genes$s.genes)
+genes_exclude <- union(mt_ri, cycle_prolif)
+
+```
+
+
+```{r run Seurat pipeline on kpmp only object}
+
+#I ran it first without harmonizing on sample and clustering showed we need harmonization
+
+so_kpmp <- so_kpmp %>% FindVariableFeatures()
+vargenes_human <- VariableFeatures(so_kpmp)
+vargenes_human <- vargenes_human[vargenes_human %nin% genes_exclude] #remove ribo, MT, prolif genes
+VariableFeatures(so_kpmp) <- vargenes_human
+
+so_kpmp <- so_kpmp %>% ScaleData(verbose = .verbose)
+so_kpmp <- so_kpmp %>% RunPCA(npcs = 20, verbose = .verbose)
+so_kpmp <- so_kpmp %>% RunHarmony.Seurat('samplename', theta = 2, 
+                      max.iter.harmony = 50, verbose = .verbose)
+so_kpmp <- so_kpmp %>% FindNeighbors(dims = 1:20, reduction = 'harmony', verbose = .verbose)
+so_kpmp <- so_kpmp %>% RunUMAP(reduction = 'harmony', dims = 1:20) 
+
+res <- 0.1
+so_kpmp <- so_kpmp %>% FindClusters(resolution = res, algorithm = 4) #leiden
+clustColName_old <- glue("RNA_snn_res.{res}")
+clustColName_new <- glue("RNA_snn_res.{sprintf(res, fmt = '%#.1f')}") #want 1 to appear as 1.0
+so_kpmp@meta.data <- so_kpmp@meta.data %>% dplyr::rename(!!clustColName_new := clustColName_old)
+so_kpmp@meta.data[,clustColName_new] <- as.factor(sprintf(so_kpmp@meta.data[,clustColName_new], fmt = '%02d')) #to fix alphabetical ordering of clusters ("1", "10", "2", etc.)
+so_kpmp$seurat_clusters <- so_kpmp@meta.data[,clustColName_new]
+Idents(so_kpmp) <- so_kpmp$seurat_clusters
+
+DimPlot(so_kpmp, group.by = "seurat_clusters", label = T, shuffle = T)
+FeaturePlot(so_kpmp, "CD68")
+
+kpmp_degs_clust <- sc_seurat_deg_clean(FindAllMarkers(so_kpmp, logfc.threshold = 0.5, min.diff.pct = 0.1))
+
+```
+
+```{r Load the mouse seurat object}
+#This is to get all the mouse metadata
+so_mouse <- readRDS("R_data/integrated/so_mouse.rds")
+exp_mouse = so_mouse@assays$RNA@counts
+meta_mouse = so_mouse@meta.data
+meta_mouse$Cell = rownames(meta_mouse)
+meta_mouse$species = 'mouse'
+meta_mouse <- meta_mouse %>% dplyr::select(!c(nCount_RNA_preSoupX:nFeature_HTO, seurat_clusters_old:RNA_snn_res.2.0)) #remove unnecessary columns
+meta_mouse <- meta_mouse %>% dplyr::rename(mysample = sample, mycellIdent = cellIdent)
+
+```
+
+```{r Load mouse+AMP data}
+#This is to get the humanized mouse expression
+
+so_hm <- readRDS("R_data/human_mouse/so_hm.rds")
+exp_humanized_mouse <- so_hm@assays$RNA@counts[,so_hm$species == "mouse"]
+# How many genes intersecting mouse and human (after translation)
+n.venn(rownames(exp_humanized_mouse), rownames(exp_human)) 
+
+#fraction of kpmp expression in humanized mouse genes
+sum(exp_humanized_mouse[intersect(rownames(exp_humanized_mouse), rownames(exp_human)),])/sum(exp_humanized_mouse) #0.9972283, great
+
+
+```
+
+#Adapt code from Joyce Kang
+```{r}
+suppressPackageStartupMessages({
+    library(harmony)
+    library(tidyverse)
+    library(data.table)
+    library(matrixStats)
+    library(Matrix)
+    library(uwot)
+    library(plyr)
+    library(dplyr)
+    library(singlecellmethods)
+    library(Rcpp)
+    library(irlba)
+    library(class) # for knn
+    library(presto)
+    library(RANN) # for nn
+    library(reshape2)
+    library(stats) # for distance
+    library(Seurat)
+    library(symphony)
+    library(biomaRt)
+
+    # For plotting
+    library(pheatmap)
+    library(RColorBrewer)
+    library(ggrastr)
+    library(ggpubr)
+    library(ggrepel)
+    library(ggplot2)
+    library(patchwork)
+    library(viridis)
+})
+
+fig.size <- function (height, width) {
+    options(repr.plot.height = height, repr.plot.width = width, repr.plot.res = 200)
+}
+
+source('R_scripts/Joyce_Kang_scripts/utils_seurat.R') # functions to use Symphony with Seurat
+```
+
+##Integrate both mouse and human de novo using Harmony
+
+#Set up starting Seurat object
+
+Normalization
+```{r}
+## library size normalization
+exp_human_norm = singlecellmethods::normalizeData(exp_human, 1e4, 'log')
+exp_humanized_mouse_norm = singlecellmethods::normalizeData(exp_humanized_mouse, 1e4, 'log')
+```
+
+Make exp (combined mouse and human normalized count matrix) and meta (combined metadata)
+```{r}
+genes_to_keep = intersect(rownames(exp_human_norm), rownames(exp_humanized_mouse_norm))
+length(genes_to_keep)
+
+exp_human_norm = exp_human_norm[genes_to_keep,]
+exp_humanized_mouse_norm = exp_humanized_mouse_norm[genes_to_keep,]
+```
+
+```{r}
+meta = plyr::rbind.fill(meta_mouse, meta_human)
+meta$strain <- factor(meta$strain, strains)
+meta <- meta %>% dplyr::rename(nCount_RNA_orig = nCount_RNA, nFeature_RNA_orig = nFeature_RNA)
+rownames(meta) = meta$Cell
+meta = meta %>%tibble::rownames_to_column()
+head(meta)
+
+exp = cbind(exp_humanized_mouse_norm, exp_human_norm)
+
+```
+
+```{r Create KPMP+Mouse Seurat object}
+so_kpmp_mouse <- Seurat::CreateSeuratObject(exp)
+so_kpmp_mouse@meta.data = so_kpmp_mouse@meta.data %>% tibble::rownames_to_column()
+so_kpmp_mouse@meta.data = so_kpmp_mouse@meta.data %>% left_join(meta, by = "rowname") 
+rownames(so_kpmp_mouse@meta.data) = so_kpmp_mouse@meta.data$rowname
+
+vars_saveByName(so_kpmp_mouse, "R_data/kpmp")
+```
+
+##Integration using Harmony
+
+```{r}
+# calculate variable genes using raw counts
+genes_to_keep = intersect(rownames(exp_human), rownames(exp_humanized_mouse))
+length(genes_to_keep)
+exp_human = exp_human[genes_to_keep,]
+exp_humanized_mouse = exp_humanized_mouse[genes_to_keep,]
+```
+
+```{r}
+# Top 1500 genes in human
+vargenes_human = symphony::vargenes_vst(exp_human, topn = 1500)
+
+# Top 1500 genes in mouse
+vargenes_mouse = symphony::vargenes_vst(exp_humanized_mouse, topn = 1500)
+vargenes_combined = union(vargenes_mouse, vargenes_human)
+```
+
+Exclude ribosomal, cell cycle, mitochondrial genes
+```{r}
+# before exclude
+length(vargenes_combined)
+
+vargenes_combined <- vargenes_combined[-which(vargenes_combined %in% genes_exclude)]
+
+# after exclude
+length(vargenes_combined)
+```
+
+```{r}
+VariableFeatures(so_kpmp_mouse) <- vargenes_combined
+```
+
+```{r}
+.verbose = TRUE
+so_kpmp_mouse = so_kpmp_mouse %>% 
+    ScaleData(verbose = .verbose) %>% 
+    RunPCA(npcs = 20, verbose = .verbose) %>% 
+    RunHarmony.Seurat(c('species', 'mysample', 'technology'), theta = c(2.5, 0.5, 0.5), 
+                      max.iter.harmony = 50, verbose = .verbose) %>% 
+    FindNeighbors(dims = 1:20, reduction = 'harmony', verbose = .verbose)
+
+## Currently, Seurat does not let you cache the umap model for future mapping
+## Therefore, please use this custom function to learn a saveable UMAP model
+so_kpmp_mouse[['umap']] <- RunUMAP2(Embeddings(so_kpmp_mouse, 'harmony')[, 1:20], 
+                          assay='RNA', verbose=FALSE, umap.method='uwot', return.model=TRUE)
+```
+
+Label transfer in Harmony space using k-NN
+
+```{r}
+idx_mouse = which(so_kpmp_mouse@meta.data$species == 'mouse')
+Zmouse = Embeddings(so_kpmp_mouse, 'harmony')[idx_mouse,]
+meta_mouse = so_kpmp_mouse@meta.data[idx_mouse, ]
+
+idx_human = which(so_kpmp_mouse@meta.data$species == 'human')
+Zhuman = Embeddings(so_kpmp_mouse, 'harmony')[idx_human,]
+meta_human = so_kpmp_mouse@meta.data[idx_human, ]
+
+set.seed(0)
+knn_pred = as.character(class::knn(Zmouse, Zhuman, meta_mouse$mycellIdent, k = 5, prob = TRUE))
+# knn_prob = attributes(knn_pred)$prob
+so_kpmp_mouse$mycellIdent[idx_human] = knn_pred
+so_kpmp_mouse$species = factor(so_kpmp_mouse$species, levels = c('mouse', 'human'))
+table(so_kpmp_mouse@meta.data$species)
+
+rm(idx_mouse, idx_human, knn_prob)
+```
+
+```{r}
+cc = class::knn(Zmouse, Zhuman, meta_mouse$mycellIdent, k = 5, prob = TRUE)
+so_kpmp_mouse@meta.data$prob = NA
+so_kpmp_mouse@meta.data$prob[which(so_kpmp_mouse@meta.data$species == 'human')] = attributes(cc)$prob
+
+rm(Zmouse, Zhuman)
+```
+
+##Plots
+
+#Plot main figure embedding
+
+```{r}
+# Color definitions
+cellIdents_colors = c('NC1' = '#0D47A1',
+             'NC2' = '#039BE5',
+             'C1' = '#FF6F00',
+             'C2' = '#FFB300',
+             'RM' = '#B71C1C',
+             'DC1' = '#00897B',
+             'DC2' = '#388E3C',
+             'MDSC' = '#EF67EB',
+             'Ccr7' = '#AB47BC',
+             'pDC' = '#00695C')
+```
+
+```{r}
+fig.size(4, 9)
+pdf(file.path(analysisFolder, 'Myeloid_embedding_byspecies.pdf'), width = 9, height = 4)
+p1 = cbind(so_kpmp_mouse@meta.data, so_kpmp_mouse@reductions$umap@cell.embeddings) %>%
+    sample_frac(1L) %>%
+    ggplot() + 
+        geom_point_rast(aes(x = UMAP_1, y = UMAP_2, col = mycellIdent), size = 0.2) +
+        theme_classic(base_size = 14) + facet_wrap(~species) +
+        scale_color_manual(values = cellIdents_colors) + labs(col = '') +
+        guides(colour = guide_legend(override.aes = list(size = 4))) +
+        theme(strip.text.x = element_text(size = 14))
+print(p1)
+dev.off()
+p1
+rm(p1)
+```
+
+
+```{r}
+fig.size(4, 5.5)
+pdf(file.path(analysisFolder, 'Myeloid_embedding_colorbyspecies.pdf'), width = 5.5, height = 4)
+p2 = cbind(so_kpmp_mouse@meta.data, so_kpmp_mouse@reductions$umap@cell.embeddings) %>%
+    sample_frac(1L) %>%
+    ggplot() + 
+        geom_point_rast(aes(x = UMAP_1, y = UMAP_2, col = species), size = 0.2) +
+        theme_classic(base_size = 14) + 
+        labs(col = '') + ggtitle('Harmonized embedding') +
+        guides(colour = guide_legend(override.aes = list(size = 4))) +
+        theme(strip.text.x = element_text(size = 14)) +
+        theme(plot.title = element_text(hjust = 0.5))
+print(p2)
+dev.off()
+p2
+rm(p2)
+
+```
+
+
+```{r}
+# Save
+write.table(knn_pred, 
+    file.path(analysisFolder, 'predicted_labels_Harmony_thetaspecies2.5sample0.5tech0.5.txt'), 
+    quote = F, row.names = F, col.names = F)
+vars_saveByName(so_kpmp_mouse, "R_data/kpmp") # save Seurat so_kpmp_mouse
+
+rm(knn_pred)
+```
+
+##Plot UMAP separated by disease/healthy
+
+```{r}
+dat = cbind(so_kpmp_mouse@meta.data, so_kpmp_mouse@reductions$umap@cell.embeddings)
+dat_mouse = dat %>% filter(species == 'mouse')
+# dat_mouse$Cell = rownames(dat_mouse)
+all(rownames(dat_mouse) == rownames(meta_mouse))
+# dat_mouse = merge(dat_mouse, meta_mouse, by = 'rowname')
+colnames(dat_mouse)
+
+dat_human = dat %>% filter(species == 'human')
+# dat_human$cells = rownames(dat_human)
+all(rownames(dat_human) == rownames(meta_human))
+# dat_human = merge(dat_human, meta_human, by = 'rowname')
+colnames(dat_human)
+```
+
+
+```{r}
+fig.size(3.5, 10)
+pdf(file.path(analysisFolder, 'Myeloid_embedding_mouse_facet_age.pdf'), width = 10, height = 3.5)
+p = dat_mouse %>%
+    sample_frac(1L) %>%
+    ggplot() + 
+        geom_point_rast(aes(x = UMAP_1, y = UMAP_2, col = mycellIdent), size = 0.15) +
+        theme_classic(base_size = 14) + facet_wrap(~age) +
+        scale_color_manual(values = cellIdents_colors) + labs(col = '') +
+        guides(colour = guide_legend(override.aes = list(size = 4))) +
+        theme(strip.text.x = element_text(size = 14))
+print(p)
+dev.off()
+p
+rm(p)
+```
+
+```{r}
+fig.size(3.5, 8)
+pdf(file.path(analysisFolder, 'Myeloid_embedding_human_facet_sampleType3.pdf'), width = 10, height = 3.5)
+p = dat_human %>%
+    sample_frac(1L) %>%
+    ggplot() + 
+        geom_point_rast(aes(x = UMAP_1, y = UMAP_2, col = mycellIdent), size = 0.15) +
+        theme_classic(base_size = 14) + facet_wrap(~sampleType3) +
+        scale_color_manual(values = cellIdents_colors) + labs(col = '') +
+        guides(colour = guide_legend(override.aes = list(size = 4))) +
+        theme(strip.text.x = element_text(size = 14))
+print(p)
+dev.off()
+p
+rm(p)
+```
+
+Tables of age/disease x cellIdent for mouse and for kpmp
+```{r}
+table(dat_mouse$age, dat_mouse$mycellIdent)
+tableRates(dat_mouse$age, dat_mouse$mycellIdent, MARGIN = 1, digits = 3)
+
+table(dat_human$sampleGroup, dat_human$mycellIdent)
+tableRates(dat_human$sampleGroup, dat_human$mycellIdent, MARGIN = 1, digits = 3)
+
+#also do sampleType3 for human
+table(dat_human$sampleType3, dat_human$mycellIdent)
+tableRates(dat_human$sampleType3, dat_human$mycellIdent, MARGIN = 1, digits = 3)
+```
+
+Tables of sample x cellIdent for kpmp
+```{r}
+kpmp_sample_cellIdent_counts <- tableDF(dat_human$mysample, dat_human$mycellIdent) %>% rownames_to_column("mysample")
+kpmp_sample_cellIdent_counts <- kpmp_patients %>% left_join(kpmp_sample_cellIdent_counts)
+
+
+kpmp_sample_cellIdent_rates <- tableRates(dat_human$mysample, dat_human$mycellIdent, MARGIN = 1, digits = 3) %>% rownames_to_column("mysample")
+kpmp_sample_cellIdent_rates <- kpmp_patients %>% left_join(kpmp_sample_cellIdent_rates)
+
+#Boxplots
+
+#create pairs for showing p-values on box plots
+#from Chat GPT
+generate_pairs <- function(input_vector) {
+  combinations <- combn(input_vector, 2)# Generate combinations of 2 elements
+  pairs_list <- split(combinations, col(combinations)) # Convert matrix to list of vectors
+  return(pairs_list)
+}
+
+h = 5; w = 1.7
+marg = -0.4 #margin
+#sampleType3
+set.seed(4765)
+ggplot(kpmp_sample_cellIdent_rates, aes(x = sampleType3, y = C2)) + geom_boxplot() + geom_jitter(color="black") + ylab("Classical 2 Frequency") + xlab("") + ylab("") + 
+  theme(axis.text = element_blank(),
+        plot.margin = margin(0, 0, marg, marg, "cm")) + 
+  stat_compare_means(comparisons = generate_pairs(kpmp_sampleTypes_3), tip.length = 0.005, label = "p.signif")
+ggsave(file.path(analysisFolder, "C2_sampleType3_boxplots.tiff"), units="in", height=h, width=w, dpi=300, compression = 'lzw') 
+
+#sampleType4
+if(FALSE){ #we'll probably stick with just sampleType3
+  set.seed(4765)
+  ggplot(kpmp_sample_cellIdent_rates, aes(x = sampleType4, y = C2)) + geom_boxplot() + geom_jitter(color="black") + ylab("Classical 2 Frequency") + stat_compare_means(comparisons = generate_pairs(kpmp_sampleTypes_4))
+  ggsave(file.path(analysisFolder, "C2_sampleType4_boxplots.pdf"))
+}
+
+```
+
+```{r}
+so_kpmp$myCellIdent <- meta_human$mycellIdent
+so_kpmp$prob <- meta_human$prob
+
+tableDF(so_kpmp$myCellIdent, so_kpmp$seurat_clusters)
+tableRates(so_kpmp$myCellIdent, so_kpmp$seurat_clusters, MARGIN = 2, digits = 3)
+
+a <- tableDF(so_kpmp$samplename, so_kpmp$seurat_clusters)
+
+test <- chisq.test(a)
+data <- test$residuals / sqrt(1 - test$expected / sum(test$expected))
+data %>% as.data.frame() %>% mutate(sampleName = row_number()) %>% pivot_longer(-sampleName, names_to = "clust", values_to = "val") 
+#Plot heatmap of residuals; Code adapted from ChatGPT
+ggplot(data, aes(x = clust, y = sampleName, fill = val)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+  geom_text(aes(label = round(val, 2)), size = 3, color = "black") +
+  theme_minimal()
+
+
+```
+
+```{r Print kpmp only UMAPS}
+pdf(file.path(analysisFolder, 'kpmp_dimplots.pdf'), width = 8, height = 6)
+print(DimPlot(so_kpmp, group.by = "seurat_clusters", label = T, shuffle = T))
+print(DimPlot(so_kpmp, group.by = "myCellIdent", label = T, shuffle = T))
+print(DimPlot(so_kpmp, group.by = "sampleType3", label = T, shuffle = T))
+dev.off()
+
+pdf(file.path(analysisFolder, 'kpmp_dimplots_split.pdf'), width = 8, height = 6)
+print(DimPlot(so_kpmp, group.by = "seurat_clusters", label = F, shuffle = T, split.by = "seurat_clusters", ncol = 3))
+print(DimPlot(so_kpmp, group.by = "myCellIdent", label = F, shuffle = T, split.by = "myCellIdent", ncol = 3))
+print(DimPlot(so_kpmp, group.by = "sampleType3", label = F, shuffle = T, split.by = "sampleType3", ncol = 2))
+dev.off()
+# ggsave(file.path(analysisFolder, "kpmp"), units="in", height=h, width=w, dpi=300, compression = 'lzw') 
+
+```
+```{r Print umaps of label transfer probs for kpmp and amp}
+
+prob_levels <- c("1.0", "0.8", "0.6", "0.4", "0.2")
+#AMP
+#adjust the handful of numbers that aren't a multiple of 0.2
+prob_round <- round(so_hm$amp_prob_label,2)
+prob_round[prob_round == 0.5] <- 0.4
+prob_round[prob_round == 0.67] <- 0.6
+prob_round[prob_round == 0.83] <- 0.8
+so_hm$amp_prob_label_factor <- factor(sprintf('%#.1f', prob_round), prob_levels)
+
+#KPMP
+#adjust the handful of numbers that aren't a multiple of 0.2
+prob_round <- round(so_kpmp_mouse$prob,2)
+prob_round[prob_round == 0.5] <- 0.4
+prob_round[prob_round == 0.67] <- 0.6
+prob_round[prob_round == 0.83] <- 0.8
+so_kpmp_mouse$prob_factor <- factor(sprintf('%#.1f', prob_round), prob_levels)
+
+rm(prob_round)
+
+color_vector <- c("red", "orange", "yellow", "green", "blue")
+h = 6; w = 10
+so <- so_hm %>% subset(species == "human")
+p1 <- DimPlot(so, group.by = "cellIdent", label = F, shuffle = T, cols = cellIdents_colors) + ggtitle("AMP", "cellIdent label")
+p2 <- DimPlot(so, group.by = "amp_prob_label_factor", label = F, shuffle = T, cols = color_vector) + ggtitle("AMP", "Label probability")
+ggsave("analysis/human_mouse/amp_label_transfer_probs.pdf", p1+p2, height = h, width = w, units = "in")
+
+so <- so_kpmp_mouse %>% subset(species == "human")
+p1 <- DimPlot(so, group.by = "mycellIdent", label = F, shuffle = T, cols = cellIdents_colors) + ggtitle("KPMP", "cellIdent label")
+p2 <- DimPlot(so, group.by = "prob_factor", label = F, shuffle = T, cols = color_vector) + ggtitle("KPMP", "Label probability")
+ggsave("analysis/kpmp/kpmp_label_transfer_probs.pdf", p1+p2, height = h, width = w, units = "in")
+rm(p1,p2)
+
+
+
+```
+
+
+###EXAMINE RMs
+```{r}
+
+so_kpmp_mouse <- readRDS("~/R_data/kpmp/so_kpmp_mouse.rds")
+
+so_kpmp_mouse_RM <- so_kpmp_mouse %>% subset(mycellIdent == "RM")
+so_kpmp_mouse_RM@meta.data <- droplevels(so_kpmp_mouse_RM@meta.data)
+
+so_kpmp_mouse_RM$clust_RM <- NA
+so_kpmp_mouse_RM@meta.data[so_kpmp_mouse_RM$species == "mouse", ]$clust_RM <- so_hm_RM@meta.data[so_hm_RM$species == "mouse", ]$clust_RM
+
+.verbose = TRUE
+set.seed(0)
+so_kpmp_mouse_RM = so_kpmp_mouse_RM %>%
+    FindVariableFeatures(selection.method = "vst", nfeatures = 2000) %>% 
+    ScaleData(verbose = .verbose) %>% 
+    RunPCA(npcs = 20, verbose = .verbose)
+```
+
+###Harmony
+
+Species theta = 5 and sample theta = 2, tech = 0.5, sigma = 0.2, nclust = 50
+
+Increasing sigma can help reduce the tiny clusters
+
+Reducing the nclusters is appropriate when there are not expected to be many cell states
+
+Actually using sigma = 0.2 caused human and mouse to be completely separated on UMAP; Using default sigma = 0.1 makes it much better
+
+```{r}
+set.seed(0)
+so_kpmp_mouse_RM = so_kpmp_mouse_RM %>% RunHarmony.Seurat(c('species', 'mysample', 'technology'), 
+                            theta = c(5, 2, 0.5), 
+                            max.iter.harmony = 50, sigma = 0.1, nclust = 50, plot_convergence = TRUE) #sigma = 0.2
+so_kpmp_mouse_RM = so_kpmp_mouse_RM %>% FindNeighbors(dims = 1:20, reduction = 'harmony', verbose = .verbose)
+```
+
+```{r}
+## Currently, Seurat does not let you cache the umap model for future mapping
+## Therefore, please use this custom function to learn a saveable UMAP model
+so_kpmp_mouse_RM[['umap']] <- RunUMAP2(Embeddings(so_kpmp_mouse_RM, 'harmony'), 
+                          assay='RNA', verbose=FALSE, umap.method='uwot', return.model=TRUE)
+fig.size(3, 5)
+DimPlot(so_kpmp_mouse_RM, reduction = 'umap', group.by = 'strain', shuffle = TRUE)
+DimPlot(so_kpmp_mouse_RM, reduction = 'umap', group.by = 'species', shuffle = TRUE)
+
+vars_saveByName(so_kpmp_mouse_RM, "R_data/kpmp/")
+
+```
+
+
+Label transfer
+
+```{r}
+idx_mouse = which(so_kpmp_mouse_RM@meta.data$species == 'mouse')
+Zmouse = Embeddings(so_kpmp_mouse_RM, 'harmony')[idx_mouse,]
+
+idx_human = which(so_kpmp_mouse_RM@meta.data$species == 'human')
+Zhuman = Embeddings(so_kpmp_mouse_RM, 'harmony')[idx_human,]
+```
+
+```{r}
+set.seed(0)
+knn_pred = as.character(class::knn(Zmouse, Zhuman, so_kpmp_mouse_RM[, idx_mouse]$clust_RM, k = 5, prob = TRUE))
+so_kpmp_mouse_RM@meta.data[idx_human,]$clust_RM = knn_pred
+
+so_kpmp_mouse$clust_RM <- NA
+so_kpmp_mouse@meta.data[Cells(so_kpmp_mouse_RM), ]$clust_RM <-  so_kpmp_mouse_RM$clust_RM
+
+cc = class::knn(Zmouse, Zhuman, so_kpmp_mouse_RM[, idx_mouse]$clust_RM, k = 5, prob = TRUE)
+so_kpmp_mouse_RM$prob_RM = NA
+so_kpmp_mouse_RM@meta.data$prob_RM[idx_human] = attributes(cc)$prob
+
+so_kpmp_mouse$prob_RM <- NA
+so_kpmp_mouse@meta.data[Cells(so_kpmp_mouse_RM), ]$prob_RM <-  so_kpmp_mouse_RM$prob_RM
+
+rm(Zmouse, Zhuman)
+
+#adjust the handful of numbers that aren't a multiple of 0.2
+#In RM only object
+prob_round <- round(so_kpmp_mouse_RM$prob_RM,2)
+prob_round[prob_round == 0.5] <- 0.4
+prob_round[prob_round == 0.67] <- 0.6
+prob_round[prob_round == 0.83] <- 0.8
+so_kpmp_mouse_RM$prob_RM_factor <- factor(sprintf('%#.1f', prob_round), prob_levels)
+
+#In all object
+prob_round <- round(so_kpmp_mouse$prob_RM,2)
+prob_round[prob_round == 0.5] <- 0.4
+prob_round[prob_round == 0.67] <- 0.6
+prob_round[prob_round == 0.83] <- 0.8
+so_kpmp_mouse$prob_RM_factor <- factor(sprintf('%#.1f', prob_round), prob_levels)
+
+rm(prob_levels)
+
+tableDF(so_kpmp_mouse_RM$clust_RM, so_kpmp_mouse_RM$prob_RM_factor)
+aggregate(so_kpmp_mouse_RM$prob_RM[idx_human], by = list(so_kpmp_mouse_RM$clust_RM[idx_human]), FUN = mean)
+
+table(so_kpmp_mouse_RM$clust_RM, so_kpmp_mouse_RM$species)
+tableRates(so_kpmp_mouse_RM$clust_RM, so_kpmp_mouse_RM$species, MARGIN = 2, digits = 3)
+
+fig.size(4, 9)
+p1 <- DimPlot(so_kpmp_mouse_RM, group.by = 'species', shuffle = TRUE) + 
+    ggtitle('KPMP + Mouse')
+p2 <- DimPlot(so_kpmp_mouse_RM, split.by = 'species', group.by = 'clust_RM', shuffle = TRUE) + 
+    ggtitle('KPMP + Mouse')
+ggsave(file.path(analysisFolder,"KPMP_Mouse_RM_Dimplots.pdf"), plot = p1/p2, height = 10, width = 8)
+```
+
+
+
+
+
+#Tabulate label transfer probabilities
+```{r}
+a <- tableDF(so_kpmp_mouse$mycellIdent, so_kpmp_mouse$prob, useNA = "no") #excludes mouse, which has no prob
+#merge columns for 0.5, 0.6667, 0.83 (which represent a very small fraction
+# of tota)l into neighboring columns to clean it up.
+colnames(a) <- as.character(round(as.numeric(colnames(a)),2))
+a$`0.4` <- a$`0.4` + a$`0.5`
+a$`0.6` <- a$`0.6` + a$`0.67`
+a$`0.8` <- a$`0.8` + a$`0.83`
+a <- a %>% select(!c("0.5", "0.67", "0.83"))
+
+sc_seurat_aggregate_vars(so_kpmp_mouse %>% subset(species == "human"), "prob", "mycellIdent")
+
+```
+
+```{r scratch}
+kpmp_sampleTypes_byCell <- data.frame(fread("KPMP/KPMP_LD_27_18_barcode_sampletype.txt"))
+n.venn(Cells(so_kpmp), kpmp_sampleTypes_byCell$barcode)
+#41 6284    0 There are 41 Cells in the seurat object that aren't in Raji's list
+
+kpmp_sampleTypes_raji <- kpmp_sampleTypes_byCell %>% summarise(.by = !barcode) %>% arrange(samplename)
+
+kpmp_sampleGroups_djl <- so_kpmp@meta.data %>% summarise(.by = c(samplename, sampleGroup)) %>% arrange(samplename)
+
+kpmp_sampleTypes <- full_join(kpmp_sampleGroups_djl, kpmp_sampleTypes_raji)
+table(kpmp_sampleTypes$sampleType)
+
+kpmp_meta <- so_kpmp@meta.data
+kpmp_meta <- kpmp_meta %>% rownames_to_column("barcode") %>% left_join(kpmp_sampleTypes_byCell)
+
+table(kpmp_meta$samplename, kpmp_meta$sampleType, useNA = "ifany")
+
+```
+
